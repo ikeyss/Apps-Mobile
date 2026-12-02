@@ -565,7 +565,11 @@ function makeGlow(body) {
       transparent: true,
       depthTest: false,
       depthWrite: false,
-      blending: THREE.AdditiveBlending,
+      // luz aditiva com alfa "pré-multiplicado": onde não há brilho, o canvas continua transparente
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneFactor,
       uniforms: { uAlpha: { value: 0 }, uColor: { value: new THREE.Color(1, 1, 1) }, uR: { value: 0 } },
       vertexShader: `
         varying vec2 vUv;
@@ -590,11 +594,11 @@ function makeGlow(body) {
   scene.add(mesh);
   return mesh;
 }
-const GLOW_BODY = 'float g = pow(max(1.0 - r, 0.0), 2.0); gl_FragColor = vec4(uColor * g * uAlpha, 1.0);';
+const GLOW_BODY = 'float g = pow(max(1.0 - r, 0.0), 2.0); float a = clamp(g * uAlpha, 0.0, 1.0); gl_FragColor = vec4(uColor * a, a);';
 const flashGlow = makeGlow(GLOW_BODY);
 const birthGlow = makeGlow(GLOW_BODY);
 const shockRing = makeGlow(
-  'float ring = smoothstep(uR - 0.10, uR, r) * (1.0 - smoothstep(uR, uR + 0.015, r)); gl_FragColor = vec4(uColor * ring * uAlpha, 1.0);'
+  'float ring = smoothstep(uR - 0.10, uR, r) * (1.0 - smoothstep(uR, uR + 0.015, r)); float a = clamp(ring * uAlpha, 0.0, 1.0); gl_FragColor = vec4(uColor * a, a);'
 );
 shockRing.material.uniforms.uColor.value.setRGB(1.0, 0.8, 0.55);
 
