@@ -14,7 +14,7 @@ const CONFIG = {
   ],
   date: null,               // null = data e hora de agora (real). Para testar: '2026-12-21T12:00:00Z'
   clockwise: false,         // false = a Terra gira para leste (anti-horário visto do polo norte), como a real
-  secondsPerRotation: 10,   // quanto dura 1 dia (meio-dia até o meio-dia seguinte) na tela
+  secondsPerRotation: 12,   // quanto dura 1 dia (meio-dia até o meio-dia seguinte) na tela
   sunTowardCamera: 13,      // graus: o Sol fica à esquerda, levemente voltado para quem olha
   cameraElevation: 28,      // graus: de quanto "por cima" da órbita a câmera olha
   sizeVsViewport: 0.24,     // tamanho do conjunto (Terra + Lua) em relação à tela
@@ -30,8 +30,18 @@ const MOON = {
   radius: 1737.4 / 6371, // tamanho real da Lua em relação à Terra (≈ 0,273 do raio da Terra, que vale 1)
   orbitRadius: 2.2,      // distância até a Terra (comprimida: a real seria ~60 raios da Terra, não cabe na tela)
   inclination: 5.145,    // inclinação real da órbita da Lua em relação à órbita da Terra (graus)
-  realRatio: true,       // true = proporção real: a Lua leva 29,53 dias para voltar à mesma fase
-  orbitSec: 14,          // só usado quando realRatio = false (modo rápido, para ver a Lua girar logo)
+  realRatio: false,      // true = proporção real (29,53 dias por volta, bem lenta); false = usa orbitSec
+  orbitSec: 48,          // segundos para a Lua dar uma volta (e passar por todas as fases)
+};
+
+// Cliques na Terra
+const CLICKS = {
+  fireAt: 20,            // do 20º clique em diante a Terra pega fogo (e o fogo cresce a cada clique)
+  explodeAt: 25,         // 25º clique seguido = explosão
+  rebirthAt: 7.6,        // segundos depois da explosão até a Terra começar a nascer de novo
+  birthSec: 5.5,         // quanto leva para crescer do tamanho de um grão até o normal
+  fragments: 60000,      // pedaços visíveis na explosão
+  maxSpeed: 90,          // limite da velocidade de rotação (múltiplo do normal)
 };
 /* ============================================== */
 
@@ -88,6 +98,28 @@ function loadTexture(urls, onLoad) {
     loader.load(list[i], onLoad, undefined, () => tryAt(i + 1));
   };
   tryAt(0);
+}
+
+// Lê as cores da textura para que os pedaços da explosão tenham as cores dos continentes e oceanos
+let earthSampler = null;
+let moonSampler = null;
+function makeSampler(img) {
+  try {
+    const W = 1024, H = 512;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0, W, H);
+    const data = ctx.getImageData(0, 0, W, H).data;
+    return (u, v) => {
+      const x = Math.min(W - 1, Math.max(0, (u * W) | 0));
+      const y = Math.min(H - 1, Math.max(0, ((1 - v) * H) | 0));
+      const k = (y * W + x) * 4;
+      return [data[k] / 255, data[k + 1] / 255, data[k + 2] / 255];
+    };
+  } catch (err) {
+    return null; // sem permissão de leitura: usa uma paleta padrão
+  }
 }
 
 /* ---------- Renderer / cena ---------- */
@@ -218,6 +250,7 @@ loadTexture(CONFIG.texture, (tex) => {
   earth.material.map = tex;
   earth.material.color.set(0xffffff);
   earth.material.needsUpdate = true;
+  earthSampler = makeSampler(tex.image);
 });
 
 /* ---------- Luzes das cidades (só aparecem no lado da noite) ---------- */
@@ -319,18 +352,32 @@ loadTexture(MOON.texture, (tex) => {
   moon.material.map = tex;
   moon.material.color.set(0xffffff);
   moon.material.needsUpdate = true;
+  moonSampler = makeSampler(tex.image);
 });
 
-/* ---------- Cliques na Terra: acelera e, no 5º clique, superGirada + fumaça ---------- */
+/* ---------- Estado dos cliques ---------- */
+// Cada clique acelera Terra e Lua, deixa a Terra mais vermelha e aumenta a fumaça.
+// No 20º clique ela pega fogo e, no 25º, explode.
+// Sem cliques, tudo esfria aos poucos e volta ao normal.
 const SPEED_LEVELS = [1, 2.5, 5, 9, 15];   // multiplicador da rotação após 0..4 cliques
-const CLICKS_FOR_SUPER = 5;                // quinto clique = superGirada
-const clickState = { clicks: 0, idle: 0, mul: 1, boost: 0, heat: 0, smoke: 0 };
+const speedForClicks = (n) => (n < SPEED_LEVELS.length ? SPEED_LEVELS[n] : 15 + (n - 4) * 3);
+const clickState = { clicks: 0, idle: 0, decay: 0, mul: 1, boost: 0, heat: 0, fire: 0, smoke: 0, kick: 0 };
 const WHITE = new THREE.Color(1, 1, 1);
 const RED_TINT = new THREE.Color(1.0, 0.18, 0.1);
 const ATMO_BLUE = new THREE.Color(0.26, 0.65, 1.0);
 const ATMO_RED = new THREE.Color(1.0, 0.25, 0.1);
+const EMIS_RED = new THREE.Color(0xff2a05);
+const EMIS_WHITE = new THREE.Color(0xffc080);
 
-const SMOKE_MAX = 260;
+// Fases: 'normal' -> 'exploding' (pedaços voando) -> 'reborn' (nascendo e crescendo) -> 'normal'
+let phase = 'normal';
+let phaseT = 0;
+let bodyScale = 1; // tamanho da Terra, da Lua e da atmosfera (1 = normal)
+const explodeAt = new THREE.Vector3();
+const stageOf = () => Math.min(clickState.clicks / (CLICKS.explodeAt - 1), 1); // 0..1 até a explosão
+
+/* ---------- Fumaça ---------- */
+const SMOKE_MAX = 4000;
 const smokePos = new Float32Array(SMOKE_MAX * 3);
 const smokeVel = new Float32Array(SMOKE_MAX * 3);
 const smokeSize = new Float32Array(SMOKE_MAX);
@@ -341,6 +388,7 @@ const smokeLife = new Float32Array(SMOKE_MAX);
 const smokeBase = new Float32Array(SMOKE_MAX);
 let smokeNext = 0;
 let smokeCarry = 0;
+let burstCarry = 0;
 
 const smokeGeo = new THREE.BufferGeometry();
 smokeGeo.setAttribute('position', new THREE.BufferAttribute(smokePos, 3).setUsage(THREE.DynamicDrawUsage));
@@ -383,7 +431,9 @@ smoke.frustumCulled = false;
 smoke.renderOrder = 10;
 scene.add(smoke);
 
-function emitSmoke() {
+// stage 0..1: quanto mais perto da explosão, mais fumaça grossa e rápida.
+// volume = true: fumaça nascendo de dentro da Terra (explosão).
+function emitSmoke(stage, volume) {
   const R = root.scale.x;
   const u = Math.random() * 2 - 1;
   const th = Math.random() * TAU;
@@ -393,26 +443,38 @@ function emitSmoke() {
   const dz = s * Math.sin(th);
   const i = smokeNext;
   smokeNext = (smokeNext + 1) % SMOKE_MAX;
-  const sp = R * (0.35 + Math.random() * 0.7);
+  const grow = 1 + stage * 0.9;
+  const r0 = volume ? Math.cbrt(Math.random()) * 0.95 : 1.02;
+  const sp = R * (0.35 + Math.random() * 0.7) * grow * (volume ? 2.2 : 1);
+  const origin = volume ? explodeAt : root.position;
 
-  smokePos[i * 3] = root.position.x + dx * R * 1.02;
-  smokePos[i * 3 + 1] = root.position.y + dy * R * 1.02;
-  smokePos[i * 3 + 2] = root.position.z + dz * R * 1.02;
+  smokePos[i * 3] = origin.x + dx * R * r0;
+  smokePos[i * 3 + 1] = origin.y + dy * R * r0;
+  smokePos[i * 3 + 2] = origin.z + dz * R * r0;
   smokeVel[i * 3] = dx * sp;
   smokeVel[i * 3 + 1] = dy * sp + R * 0.35; // tende a subir
   smokeVel[i * 3 + 2] = dz * sp * 0.5;
   smokeAge[i] = 0;
-  smokeLife[i] = 2.2 + Math.random() * 1.6;
-  smokeBase[i] = R * (0.3 + Math.random() * 0.25);
-  smokeTone[i] = Math.random();
+  smokeLife[i] = (volume ? 2.6 : 2.2) + Math.random() * (volume ? 2.0 : 1.6);
+  smokeBase[i] = R * (0.3 + Math.random() * 0.25) * grow * (volume ? 1.5 : 1);
+  smokeTone[i] = volume ? Math.random() * 0.55 : Math.random(); // da explosão: mais escura
 }
 
 function updateSmoke(dt) {
-  if (clickState.smoke > 0) {
-    clickState.smoke -= dt;
-    smokeCarry += dt * 85;
-    while (smokeCarry >= 1) { emitSmoke(); smokeCarry -= 1; }
+  // taxa de emissão: cresce com os cliques; o 5º clique, 10º... dão rajadas extras
+  let rate = 0;
+  if (phase === 'normal') {
+    if (clickState.clicks >= 5) rate = 60 + (clickState.clicks - 4) * 55;
+    if (clickState.smoke > 0) { clickState.smoke -= dt; rate = Math.max(rate, 85); }
   }
+  if (rate > 0) {
+    smokeCarry += dt * rate;
+    const stage = stageOf();
+    while (smokeCarry >= 1) { emitSmoke(stage, false); smokeCarry -= 1; }
+  } else {
+    smokeCarry = 0;
+  }
+
   const R = root.scale.x;
   const drag = Math.exp(-0.9 * dt);
   for (let i = 0; i < SMOKE_MAX; i++) {
@@ -436,32 +498,442 @@ function updateSmoke(dt) {
   smokeGeo.attributes.aAlpha.needsUpdate = true;
 }
 
+/* ---------- Explosão: pedaços, clarão e onda de choque ---------- */
+const N = CLICKS.fragments;
+const N_MOON = Math.floor(N * 0.18);
+const dStart = new Float32Array(N * 3);
+const dVel = new Float32Array(N * 3);
+const dInfo = new Float32Array(N * 4);   // tamanho, vida, sorteio, calor
+const dColor = new Float32Array(N * 3);
+
+const debrisGeo = new THREE.BufferGeometry();
+debrisGeo.setAttribute('position', new THREE.BufferAttribute(dStart, 3));
+debrisGeo.setAttribute('aVel', new THREE.BufferAttribute(dVel, 3));
+debrisGeo.setAttribute('aInfo', new THREE.BufferAttribute(dInfo, 4));
+debrisGeo.setAttribute('aColor', new THREE.BufferAttribute(dColor, 3));
+
+// A posição de cada pedaço é calculada na placa de vídeo: início + velocidade com atrito
+const debrisMaterial = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  depthTest: false,
+  uniforms: { uTime: { value: 0 }, uScale: { value: 600 }, uK: { value: 0.28 } },
+  vertexShader: `
+    attribute vec3 aVel;
+    attribute vec4 aInfo;
+    attribute vec3 aColor;
+    uniform float uTime;
+    uniform float uScale;
+    uniform float uK;
+    varying vec3 vColor;
+    varying float vAlpha;
+    void main() {
+      float t = uTime;
+      float d = (1.0 - exp(-uK * t)) / uK;
+      vec3 pos = position + aVel * d;
+      float f = clamp(1.0 - t / aInfo.y, 0.0, 1.0);
+      vAlpha = clamp(f * 2.5, 0.0, 1.0);
+      float hot = aInfo.w * exp(-t * 0.8);
+      vec3 c = mix(aColor, vec3(1.0, 0.55, 0.15), hot);
+      c += vec3(1.0, 0.8, 0.5) * exp(-t * 5.0) * aInfo.w;
+      vColor = c;
+      vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+      gl_PointSize = aInfo.x * uScale / max(-mv.z, 0.1) * (0.5 + 0.5 * f);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying vec3 vColor;
+    varying float vAlpha;
+    void main() {
+      float d = length(gl_PointCoord - 0.5) * 2.0;
+      float a = smoothstep(1.0, 0.55, d) * vAlpha;
+      if (a < 0.01) discard;
+      gl_FragColor = vec4(vColor, a);
+    }`,
+});
+const debris = new THREE.Points(debrisGeo, debrisMaterial);
+debris.frustumCulled = false;
+debris.renderOrder = 9;
+debris.visible = false;
+scene.add(debris);
+
+// Clarão e onda de choque: planos que sempre olham para a câmera, com brilho aditivo
+function makeGlow(body) {
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 2),
+    new THREE.ShaderMaterial({
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: { uAlpha: { value: 0 }, uColor: { value: new THREE.Color(1, 1, 1) }, uR: { value: 0 } },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }`,
+      fragmentShader: `
+        uniform float uAlpha;
+        uniform vec3 uColor;
+        uniform float uR;
+        varying vec2 vUv;
+        void main() {
+          float r = length(vUv - 0.5) * 2.0;
+          ${body}
+        }`,
+    })
+  );
+  mesh.visible = false;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 20;
+  scene.add(mesh);
+  return mesh;
+}
+const GLOW_BODY = 'float g = pow(max(1.0 - r, 0.0), 2.0); gl_FragColor = vec4(uColor * g * uAlpha, 1.0);';
+const flashGlow = makeGlow(GLOW_BODY);
+const birthGlow = makeGlow(GLOW_BODY);
+const shockRing = makeGlow(
+  'float ring = smoothstep(uR - 0.10, uR, r) * (1.0 - smoothstep(uR, uR + 0.015, r)); gl_FragColor = vec4(uColor * ring * uAlpha, 1.0);'
+);
+shockRing.material.uniforms.uColor.value.setRGB(1.0, 0.8, 0.55);
+
+const easeOutCubic = (x) => 1 - Math.pow(1 - x, 3);
+const easeOutBack = (x) => { const c1 = 1.4, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); };
+
+function setBodyScale(s) {
+  bodyScale = s;
+  ecliptic.scale.setScalar(s);
+  atmosphere.scale.setScalar(s);
+}
+
+// Sorteia os pedaços dentro de uma esfera (a Terra ou a Lua), com as cores da textura
+const _p = new THREE.Vector3();
+const _c = new THREE.Vector3();
+function fillDebris(from, to, mesh, sampler, localR, Rw, isMoon) {
+  mesh.getWorldPosition(_c);
+  const m = mesh.matrixWorld;
+  for (let i = from; i < to; i++) {
+    const th = Math.random() * TAU;
+    const u = Math.random() * 2 - 1;
+    const s = Math.sqrt(1 - u * u);
+    const lx = s * Math.cos(th), ly = u, lz = s * Math.sin(th); // direção local (para achar a cor)
+    const rr = Math.cbrt(Math.random());                         // 0 = centro, 1 = superfície
+    _p.set(lx * rr * localR, ly * rr * localR, lz * rr * localR).applyMatrix4(m);
+
+    const k3 = i * 3;
+    dStart[k3] = _p.x; dStart[k3 + 1] = _p.y; dStart[k3 + 2] = _p.z;
+
+    // velocidade: para fora do centro, com desordem; poucos pedaços muito rápidos
+    let vx = _p.x - _c.x, vy = _p.y - _c.y, vz = _p.z - _c.z;
+    const len = Math.hypot(vx, vy, vz) || 1;
+    vx = vx / len + (Math.random() - 0.5) * 0.9;
+    vy = vy / len + (Math.random() - 0.5) * 0.9;
+    vz = (vz / len + (Math.random() - 0.5) * 0.9) * 0.5;
+    const l2 = Math.hypot(vx, vy, vz) || 1;
+    const speed = (0.35 + Math.pow(Math.random(), 2.2) * 5.8) * Rw;
+    dVel[k3] = (vx / l2) * speed; dVel[k3 + 1] = (vy / l2) * speed; dVel[k3 + 2] = (vz / l2) * speed;
+
+    const k4 = i * 4;
+    dInfo[k4] = Rw * (0.035 + Math.pow(Math.random(), 4) * 0.16); // tamanho
+    dInfo[k4 + 1] = 3.2 + Math.random() * 4.2;                    // vida (s)
+    dInfo[k4 + 2] = Math.random();
+    const inner = rr < 0.72;
+    dInfo[k4 + 3] = inner ? 1 : (isMoon ? 0.25 : 0.4) * Math.random(); // calor: o miolo nasce em brasa
+
+    let r, g, b;
+    if (inner && !isMoon) {          // magma
+      r = 1; g = 0.35 + Math.random() * 0.35; b = 0.06;
+    } else {
+      let col = null;
+      if (sampler) {
+        const lon = Math.atan2(-lz, lx);
+        const lat = Math.asin(ly);
+        col = sampler(0.5 + lon / TAU, 0.5 + lat / Math.PI);
+      }
+      if (col) {
+        const k = 0.75 + Math.random() * 0.5;
+        r = Math.min(1, col[0] * k); g = Math.min(1, col[1] * k); b = Math.min(1, col[2] * k);
+      } else if (isMoon) {
+        r = g = b = 0.35 + Math.random() * 0.4;
+      } else {
+        const q = Math.random();
+        if (q < 0.55) { r = 0.1; g = 0.25; b = 0.5; }
+        else if (q < 0.8) { r = 0.25; g = 0.4; b = 0.18; }
+        else if (q < 0.93) { r = 0.55; g = 0.42; b = 0.28; }
+        else { r = g = b = 0.9; }
+      }
+    }
+    dColor[k3] = r; dColor[k3 + 1] = g; dColor[k3 + 2] = b;
+  }
+}
+
+function explode() {
+  root.updateMatrixWorld(true);
+  earth.getWorldPosition(explodeAt);
+  const Rw = root.scale.x * bodyScale;
+  fillDebris(0, N - N_MOON, earth, earthSampler, 1, Rw, false);
+  fillDebris(N - N_MOON, N, moon, moonSampler, MOON.radius, Rw, true);
+  for (const name of ['position', 'aVel', 'aInfo', 'aColor']) debrisGeo.attributes[name].needsUpdate = true;
+  debrisMaterial.uniforms.uTime.value = 0;
+  debris.visible = true;
+
+  // some o planeta e a atmosfera; reinicia o estado dos cliques
+  ecliptic.visible = false;
+  atmosphere.visible = false;
+  Object.assign(clickState, { clicks: 0, idle: 0, decay: 0, mul: 1, boost: 0, heat: 0, fire: 0, smoke: 0, kick: 0 });
+  ecliptic.position.set(0, 0, 0);
+  atmosphere.position.set(0, 0, 0);
+
+  // explosão de fumaça saindo de dentro
+  for (let i = 0; i < 1400; i++) emitSmoke(1, true);
+  for (let i = 0; i < 1200; i++) emitFlame(1, true); // bola de fogo
+  burstCarry = 0;
+
+  flashGlow.position.copy(explodeAt);
+  shockRing.position.copy(explodeAt);
+  phase = 'exploding';
+  phaseT = 0;
+}
+
+function beginRebirth() {
+  phase = 'reborn';
+  phaseT = 0;
+  debris.visible = false;
+  flashGlow.visible = false;
+  shockRing.visible = false;
+  setBodyScale(0.001);
+  ecliptic.visible = true;
+  atmosphere.visible = true;
+  clickState.boost = 10; // nasce girando rápido e vai se acalmando
+  birthGlow.material.uniforms.uColor.value.setRGB(0.55, 0.8, 1.0);
+}
+
+function updateExplosion(dt) {
+  if (phase === 'normal') return;
+  phaseT += dt;
+  const t = phaseT;
+  const Rw = root.scale.x;
+
+  if (phase === 'exploding') {
+    debrisMaterial.uniforms.uTime.value = t;
+
+    // clarão
+    const fa = Math.max(0, 1 - t / 0.9);
+    flashGlow.visible = fa > 0;
+    flashGlow.material.uniforms.uAlpha.value = fa * fa * 1.2;
+    flashGlow.material.uniforms.uColor.value.setRGB(1.0, 0.72, 0.4);
+    flashGlow.scale.setScalar(Rw * (3 + t * 9));
+
+    // onda de choque atravessando a tela
+    const sr = Math.min(t / 1.8, 1);
+    shockRing.visible = sr < 1;
+    shockRing.material.uniforms.uR.value = easeOutCubic(sr);
+    shockRing.material.uniforms.uAlpha.value = (1 - sr) * (1 - sr) * 0.8;
+    shockRing.scale.setScalar(Math.hypot(halfW, halfH) * 2);
+
+    // a tela treme
+    if (!reduceMotion && t < 0.9) {
+      const a = 18 * Math.pow(1 - t / 0.9, 2);
+      renderer.domElement.style.transform =
+        `translate(${((Math.random() - 0.5) * a * 2).toFixed(1)}px, ${((Math.random() - 0.5) * a * 2).toFixed(1)}px)`;
+    } else {
+      renderer.domElement.style.transform = '';
+    }
+
+    // mais fumaça nos primeiros instantes; depois ela só vai diminuindo
+    if (t < 1.4) {
+      burstCarry += dt * 1100;
+      while (burstCarry >= 1) { emitSmoke(1, true); burstCarry -= 1; }
+    }
+
+    if (t >= CLICKS.rebirthAt) beginRebirth();
+  } else if (phase === 'reborn') {
+    const x = Math.min(t / CLICKS.birthSec, 1);
+    setBodyScale(Math.max(0.001, easeOutBack(x)));
+
+    // brilho azulado do nascimento, seguindo a Terra
+    const ba = Math.max(0, 1 - t / 1.6);
+    birthGlow.visible = ba > 0;
+    birthGlow.position.copy(root.position);
+    birthGlow.material.uniforms.uAlpha.value = ba * ba * 0.7;
+    birthGlow.scale.setScalar(Rw * (1.5 + x * 2.5));
+
+    if (x >= 1) {
+      setBodyScale(1);
+      birthGlow.visible = false;
+      phase = 'normal';
+    }
+  }
+}
+
+/* ---------- Fogo: a Terra pega fogo a partir do 20º clique ---------- */
+const FLAME_MAX = 3200;
+const flamePos = new Float32Array(FLAME_MAX * 3);
+const flameVel = new Float32Array(FLAME_MAX * 3);
+const flameSize = new Float32Array(FLAME_MAX);
+const flameT = new Float32Array(FLAME_MAX);                // idade de 0 a 1
+const flameAge = new Float32Array(FLAME_MAX).fill(-1);     // -1 = chama livre
+const flameLife = new Float32Array(FLAME_MAX);
+const flameBase = new Float32Array(FLAME_MAX);
+let flameNext = 0;
+let flameCarry = 0;
+
+const flameGeo = new THREE.BufferGeometry();
+flameGeo.setAttribute('position', new THREE.BufferAttribute(flamePos, 3).setUsage(THREE.DynamicDrawUsage));
+flameGeo.setAttribute('aSize', new THREE.BufferAttribute(flameSize, 1).setUsage(THREE.DynamicDrawUsage));
+flameGeo.setAttribute('aT', new THREE.BufferAttribute(flameT, 1).setUsage(THREE.DynamicDrawUsage));
+
+const flameMaterial = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  depthTest: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: { uScale: { value: 600 } },
+  vertexShader: `
+    attribute float aSize;
+    attribute float aT;
+    uniform float uScale;
+    varying float vT;
+    void main() {
+      vT = aT;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_PointSize = aSize * uScale / max(-mv.z, 0.1);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying float vT;
+    void main() {
+      float d = length(gl_PointCoord - 0.5) * 2.0;
+      float a = smoothstep(1.0, 0.0, d);
+      vec3 col = mix(vec3(1.0, 0.95, 0.6), vec3(1.0, 0.42, 0.06), smoothstep(0.0, 0.35, vT));
+      col = mix(col, vec3(0.55, 0.06, 0.02), smoothstep(0.35, 0.95, vT));
+      float fade = smoothstep(0.0, 0.08, vT) * pow(1.0 - clamp(vT, 0.0, 1.0), 1.2);
+      gl_FragColor = vec4(col, a * fade * 0.85);
+    }`,
+});
+const flames = new THREE.Points(flameGeo, flameMaterial);
+flames.frustumCulled = false;
+flames.renderOrder = 11;
+scene.add(flames);
+
+// brilho alaranjado ao redor da Terra em chamas
+const flameGlow = makeGlow(GLOW_BODY);
+flameGlow.material.uniforms.uColor.value.setRGB(1.0, 0.42, 0.08);
+
+// level 0..1: quanto mais fogo, maiores e mais rápidas as chamas. volume = true: bola de fogo da explosão.
+function emitFlame(level, volume) {
+  const R = root.scale.x;
+  const u = Math.random() * 2 - 1;
+  const th = Math.random() * TAU;
+  const s = Math.sqrt(1 - u * u);
+  const dx = s * Math.cos(th);
+  const dy = u;
+  const dz = s * Math.sin(th);
+  const i = flameNext;
+  flameNext = (flameNext + 1) % FLAME_MAX;
+  const r0 = volume ? Math.cbrt(Math.random()) * 0.95 : 1.0;
+  const origin = volume ? explodeAt : root.position;
+  const sp = R * (0.4 + Math.random() * 0.9) * (0.6 + level * 1.4) * (volume ? 2.6 : 1);
+
+  flamePos[i * 3] = origin.x + dx * R * r0;
+  flamePos[i * 3 + 1] = origin.y + dy * R * r0;
+  flamePos[i * 3 + 2] = origin.z + dz * R * r0;
+  flameVel[i * 3] = dx * sp;
+  flameVel[i * 3 + 1] = dy * sp + R * 0.5; // as chamas sobem
+  flameVel[i * 3 + 2] = dz * sp * 0.5;
+  flameAge[i] = 0;
+  flameLife[i] = (volume ? 0.8 : 0.45) + Math.random() * (volume ? 1.0 : 0.8) * (0.7 + level * 0.6);
+  flameBase[i] = R * (0.28 + Math.random() * 0.35) * (0.7 + level * 0.9) * (volume ? 1.4 : 1);
+}
+
+function updateFlames(dt) {
+  const c = clickState;
+  const R = root.scale.x;
+  if (phase === 'normal' && c.fire > 0) {
+    flameCarry += dt * (140 + c.fire * 1500);
+    while (flameCarry >= 1) { emitFlame(c.fire, false); flameCarry -= 1; }
+  } else {
+    flameCarry = 0;
+  }
+
+  const drag = Math.exp(-1.6 * dt);
+  for (let i = 0; i < FLAME_MAX; i++) {
+    if (flameAge[i] < 0) { flameSize[i] = 0; flameT[i] = 2; continue; }
+    flameAge[i] += dt;
+    const t = flameAge[i] / flameLife[i];
+    if (t >= 1) { flameAge[i] = -1; flameSize[i] = 0; flameT[i] = 2; continue; }
+
+    flameVel[i * 3] *= drag;
+    flameVel[i * 3 + 1] = flameVel[i * 3 + 1] * drag + R * 1.2 * dt;
+    flameVel[i * 3 + 2] *= drag;
+    flamePos[i * 3] += flameVel[i * 3] * dt;
+    flamePos[i * 3 + 1] += flameVel[i * 3 + 1] * dt;
+    flamePos[i * 3 + 2] += flameVel[i * 3 + 2] * dt;
+
+    flameT[i] = t;
+    flameSize[i] = flameBase[i] * (0.5 + 1.4 * t);
+  }
+  flameGeo.attributes.position.needsUpdate = true;
+  flameGeo.attributes.aSize.needsUpdate = true;
+  flameGeo.attributes.aT.needsUpdate = true;
+
+  // aura alaranjada que pulsa e cresce com o fogo
+  const on = phase === 'normal' && c.fire > 0.01;
+  flameGlow.visible = on;
+  if (on) {
+    flameGlow.position.copy(root.position);
+    flameGlow.scale.setScalar(R * (1.5 + c.fire * 1.8));
+    flameGlow.material.uniforms.uAlpha.value = (0.12 + c.fire * 0.5) * (0.75 + Math.random() * 0.25);
+  }
+}
+
+/* ---------- Efeitos dos cliques (velocidade, calor, tremor) ---------- */
 // Devolve o multiplicador total da velocidade de rotação neste frame
 function updateClickEffects(dt) {
   const c = clickState;
   if (c.clicks > 0) {
     c.idle += dt;
-    if (c.idle > 4) c.clicks = 0; // sem cliques por 4s: volta ao normal aos poucos
+    if (c.idle > 3) { // sem cliques por 3s: esfria aos poucos, um nível a cada 0,35s
+      c.decay += dt;
+      while (c.decay > 0.35 && c.clicks > 0) { c.clicks -= 1; c.decay -= 0.35; }
+    }
+  } else {
+    c.decay = 0;
   }
-  c.mul += (SPEED_LEVELS[c.clicks] - c.mul) * (1 - Math.exp(-4 * dt));
+  c.mul += (speedForClicks(c.clicks) - c.mul) * (1 - Math.exp(-4 * dt));
   c.boost *= Math.exp(-dt / 1.3);
+  c.kick *= Math.exp(-dt / 0.25);
 
-  // a Terra fica avermelhada conforme acelera, bem vermelha na superGirada, e depois esfria até o normal
-  const targetHeat = Math.max(c.clicks * 0.08, Math.min(1, c.boost / 50));
+  // o vermelho fica mais intenso a cada clique, até o 20º, quando ela pega fogo
+  const targetHeat = Math.max(Math.min(1, c.clicks / CLICKS.fireAt), Math.min(1, c.boost / 50));
   const heatRate = targetHeat > c.heat ? 6 : 1.0; // esquenta rápido, esfria devagar
   c.heat += (targetHeat - c.heat) * (1 - Math.exp(-heatRate * dt));
   if (c.heat < 0.002) c.heat = 0;
 
-  if (earth.material.map) earth.material.color.copy(WHITE).lerp(RED_TINT, c.heat * 0.85);
-  earth.material.emissive.setHex(0xff2a05);
-  earth.material.emissiveIntensity = c.heat * 0.5;
+  // fogo: nasce no 20º clique e cresce até o 25º
+  const targetFire = c.clicks >= CLICKS.fireAt
+    ? Math.min(1, (c.clicks - CLICKS.fireAt + 1) / (CLICKS.explodeAt - CLICKS.fireAt)) : 0;
+  c.fire += (targetFire - c.fire) * (1 - Math.exp(-(targetFire > c.fire ? 5 : 1.5) * dt));
+  if (c.fire < 0.002) c.fire = 0;
+
+  if (earth.material.map) earth.material.color.copy(WHITE).lerp(RED_TINT, c.heat * 0.9);
+  earth.material.emissive.copy(EMIS_RED).lerp(EMIS_WHITE, c.fire * 0.7);
+  earth.material.emissiveIntensity = Math.pow(c.heat, 1.6) * 0.9 + c.fire * 0.9;
   atmosphere.material.uniforms.uColor.value.copy(ATMO_BLUE).lerp(ATMO_RED, c.heat);
   if (moon.material.map) moon.material.color.copy(WHITE).lerp(RED_TINT, c.heat * 0.5);
 
-  return c.mul + c.boost;
+  // tremor: cresce com os cliques e dá um tranco a cada clique
+  const stage = stageOf();
+  const amp = (stage * stage * 0.14 + c.kick * 0.035 * (1 + stage * 2)) * (reduceMotion ? 0.2 : 1);
+  ecliptic.position.set((Math.random() - 0.5) * amp * 2, (Math.random() - 0.5) * amp * 2, 0);
+  atmosphere.position.copy(ecliptic.position);
+
+  return Math.min(c.mul + c.boost, CLICKS.maxSpeed);
 }
 
 function handleEarthClick(x, y) {
+  if (phase !== 'normal') return; // durante a explosão e o renascimento, cliques não contam
   const v = root.position.clone().project(camera);
   const cx = (v.x * 0.5 + 0.5) * window.innerWidth;
   const cy = (-v.y * 0.5 + 0.5) * window.innerHeight;
@@ -471,10 +943,14 @@ function handleEarthClick(x, y) {
   const c = clickState;
   c.clicks += 1;
   c.idle = 0;
-  if (c.clicks >= CLICKS_FOR_SUPER) {
-    c.clicks = 0;
-    c.boost = reduceMotion ? 8 : 50;      // superGirada
-    c.smoke = reduceMotion ? 1.5 : 4;     // segundos emitindo fumaça
+  c.decay = 0;
+  c.kick = 1;
+  c.boost += 4;
+  if (c.clicks >= CLICKS.explodeAt) { explode(); return; }
+  if (c.clicks === CLICKS.fireAt) { for (let i = 0; i < 500; i++) emitFlame(0.6, false); } // pega fogo!
+  if (c.clicks % 5 === 0) { // 5º, 10º, 15º e 20º clique: superGirada com rajada de fumaça
+    c.boost = Math.max(c.boost, reduceMotion ? 8 : 50 + (c.clicks - 5) * 4);
+    c.smoke = Math.max(c.smoke, reduceMotion ? 1.5 : 4);
   }
 }
 
@@ -509,9 +985,11 @@ function resize() {
   halfH = Math.tan(deg(FOV / 2)) * CAM_Z;
   halfW = halfH * camera.aspect;
 
-  // escala do tamanho das partículas de fumaça (em pixels do buffer de desenho)
-  smokeMaterial.uniforms.uScale.value =
-    renderer.getDrawingBufferSize(new THREE.Vector2()).y / (2 * Math.tan(deg(FOV / 2)));
+  // escala do tamanho das partículas (em pixels do buffer de desenho)
+  const pointScale = renderer.getDrawingBufferSize(new THREE.Vector2()).y / (2 * Math.tan(deg(FOV / 2)));
+  smokeMaterial.uniforms.uScale.value = pointScale;
+  debrisMaterial.uniforms.uScale.value = pointScale;
+  flameMaterial.uniforms.uScale.value = pointScale;
 
   const outerRadius = (MOON.orbitRadius + MOON.radius) * 1.05;
   const visible = Math.min(halfH * 2, halfW * 2);
@@ -528,7 +1006,7 @@ function updateSunUniforms() {
   moon.getWorldPosition(ECL.uMoon.value);
   sun.getWorldPosition(sunWorld);
   ECL.uAnti.value.copy(ECL.uEarth.value).sub(sunWorld).normalize(); // do Sol para a Terra
-  ECL.uUnit.value = root.scale.x;
+  ECL.uUnit.value = root.scale.x * bodyScale;
   sunView.copy(sunWorld).sub(ECL.uEarth.value).normalize();         // da Terra para o Sol (câmera sem rotação)
 }
 
@@ -556,10 +1034,12 @@ renderer.setAnimationLoop(() => {
   root.rotation.x = lean.x;
   root.rotation.y = lean.y;
 
-  // cliques na Terra aceleram a rotação (5º clique = superGirada + fumaça)
+  // cliques na Terra aceleram a rotação; muitos cliques seguidos explodem a Terra
   const boost = updateClickEffects(dt);
   const orbitBoost = 1 + (boost - 1) * 0.3; // a Lua acompanha, mais de leve
   updateSmoke(dt);
+  updateFlames(dt);
+  updateExplosion(dt);
 
   // Terra gira no próprio eixo (dia e noite)
   earth.rotation.y += earthRate * speedFactor * boost * dt;
