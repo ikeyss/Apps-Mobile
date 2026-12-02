@@ -8,9 +8,16 @@ const CONFIG = {
     'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/textures/planets/earth_atmos_2048.jpg',
     'images/earth_atmos_2048.jpg', // reserva local
   ],
-  clockwise: true,          // sentido horário visto de cima do polo norte
-  secondsPerRotation: 24,   // tempo de uma volta da Terra
-  sizeVsViewport: 0.24,     // tamanho do conjunto (Terra + arcos) em relação à tela
+  lights: [ // luzes das cidades, vistas só no lado da noite
+    'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/textures/planets/earth_lights_2048.png',
+    'images/earth_lights_2048.png', // reserva local (opcional)
+  ],
+  date: null,               // null = data e hora de agora (real). Para testar: '2026-12-21T12:00:00Z'
+  clockwise: false,         // false = a Terra gira para leste (anti-horário visto do polo norte), como a real
+  secondsPerRotation: 10,   // quanto dura 1 dia (meio-dia até o meio-dia seguinte) na tela
+  sunTowardCamera: 13,      // graus: o Sol fica à esquerda, levemente voltado para quem olha
+  cameraElevation: 28,      // graus: de quanto "por cima" da órbita a câmera olha
+  sizeVsViewport: 0.24,     // tamanho do conjunto (Terra + Lua) em relação à tela
   followSpeed: 3.2,         // quanto maior, mais rápido segue o mouse
   zIndex: 150,
 };
@@ -21,12 +28,19 @@ const MOON = {
     'images/moon_1024.jpg', // reserva local
   ],
   radius: 1737.4 / 6371, // tamanho real da Lua em relação à Terra (≈ 0,273 do raio da Terra, que vale 1)
-  orbitRadius: 2.2,   // distância até a Terra (comprimida: a real seria ~60 raios da Terra, não cabe na tela)
-  orbitSec: 14,       // tempo de uma volta da Lua ao redor da Terra
-  direction: 1,       // use -1 para inverter o sentido da órbita
-  tilt: [72, -15],    // inclinação do plano da órbita [x, z] em graus
+  orbitRadius: 2.2,      // distância até a Terra (comprimida: a real seria ~60 raios da Terra, não cabe na tela)
+  inclination: 5.145,    // inclinação real da órbita da Lua em relação à órbita da Terra (graus)
+  realRatio: true,       // true = proporção real: a Lua leva 29,53 dias para voltar à mesma fase
+  orbitSec: 14,          // só usado quando realRatio = false (modo rápido, para ver a Lua girar logo)
 };
 /* ============================================== */
+
+// Constantes reais (distâncias em raios da Terra)
+const OBLIQUITY = 23.44;       // inclinação do eixo da Terra (graus)
+const SYNODIC_DAYS = 29.530589; // de lua nova a lua nova
+const REAL_MOON_DIST = 60.3;   // distância real Terra-Lua
+const REAL_SUN_RADIUS = 109.2; // raio do Sol
+const REAL_SUN_DIST = 23455;   // distância real Terra-Sol
 
 // Câmera distante com FOV estreito: mesmo enquadramento, mas sem a Lua parecer maior quando passa na frente
 const CAM_Z = 40;
@@ -35,6 +49,34 @@ const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').match
 const speedFactor = reduceMotion ? 0.3 : 1;
 const TAU = Math.PI * 2;
 const deg = (d) => (d * Math.PI) / 180;
+
+/* ---------- Astronomia: onde estão o Sol, a Lua e a Terra agora ---------- */
+const norm360 = (x) => ((x % 360) + 360) % 360;
+const sinD = (d) => Math.sin(deg(d));
+
+// Fórmulas aproximadas (precisão de cerca de 1 grau, de sobra para a tela)
+function astronomy(date) {
+  const d = date.getTime() / 86400000 + 2440587.5 - 2451545.0; // dias desde J2000
+  const g = norm360(357.528 + 0.9856003 * d);
+  const sunL = norm360(280.460 + 0.9856474 * d + 1.915 * sinD(g) + 0.020 * sinD(2 * g));
+
+  const Lp = 218.316 + 13.176396 * d;  // longitude média da Lua
+  const Mp = 134.963 + 13.064993 * d;  // anomalia média da Lua
+  const Ms = 357.529 + 0.98560028 * d; // anomalia média do Sol
+  const D = 297.850 + 12.190749 * d;   // elongação média
+  const F = 93.272 + 13.229350 * d;    // argumento de latitude
+  const moonL = norm360(
+    Lp + 6.289 * sinD(Mp) + 1.274 * sinD(2 * D - Mp) + 0.658 * sinD(2 * D) +
+    0.214 * sinD(2 * Mp) - 0.186 * sinD(Ms) - 0.114 * sinD(2 * F)
+  );
+  return {
+    sunL,                                          // longitude do Sol na eclíptica
+    moonL,                                         // longitude da Lua na eclíptica
+    node: norm360(Lp - F),                         // nó ascendente da órbita lunar
+    gmst: norm360(280.46061837 + 360.98564736629 * d), // ângulo de rotação da Terra (Greenwich)
+  };
+}
+const A = astronomy(CONFIG.date ? new Date(CONFIG.date) : new Date());
 
 // Carrega a primeira textura que funcionar da lista (CDN primeiro, depois a cópia local)
 function loadTexture(urls, onLoad) {
@@ -72,24 +114,102 @@ const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 100);
 camera.position.z = CAM_Z;
 
-scene.add(new THREE.AmbientLight(0xffffff, 0.5));
-const sun = new THREE.DirectionalLight(0xffffff, 3);
-sun.position.set(-4, 3, 5);
-scene.add(sun);
+// No espaço quase não há luz ambiente: o lado da noite fica escuro de verdade
+scene.add(new THREE.AmbientLight(0xffffff, 0.03));
 
-/* ---------- Grupo principal (segue o mouse) ---------- */
-const root = new THREE.Group();
+/* ---------- Grupos: Terra, Lua e Sol seguem a geometria real ---------- */
+const root = new THREE.Group();   // segue o mouse
 scene.add(root);
 
+const ecliptic = new THREE.Group(); // inclina o plano da órbita para a câmera olhar "de cima"
+ecliptic.rotation.x = deg(CONFIG.cameraElevation);
+root.add(ecliptic);
+
+// Coordenadas reais da eclíptica; girado para o Sol ficar sempre do lado esquerdo da tela
+const sky = new THREE.Group();
+sky.rotation.y = deg(180 + CONFIG.sunTowardCamera - A.sunL);
+ecliptic.add(sky);
+
+// Direção do Sol visto da Terra (no referencial da tela), usada pelos shaders
+const sunView = new THREE.Vector3(-1, 0, 0.2).normalize();
+
+/* ---------- Sol: luz paralela vinda do espaço ---------- */
+const sun = new THREE.DirectionalLight(0xffffff, 3);
+sun.position.set(Math.cos(deg(A.sunL)), 0, -Math.sin(deg(A.sunL))).multiplyScalar(50);
+sky.add(sun);
+sky.add(sun.target); // alvo no centro da Terra
+
+/* ---------- Eclipses reais (sombras em escala verdadeira) ---------- */
+// Terra e Lua estão comprimidas na tela, então a sombra é calculada com as distâncias reais.
+const ECL = {
+  uEarth: { value: new THREE.Vector3() },       // centro da Terra (mundo)
+  uMoon: { value: new THREE.Vector3() },        // centro da Lua (mundo)
+  uAnti: { value: new THREE.Vector3(1, 0, 0) }, // direção Sol -> Terra (mundo)
+  uUnit: { value: 1 },                          // tamanho de 1 raio da Terra no mundo
+};
+const ECL_HEAD = `
+uniform vec3 uEarth;
+uniform vec3 uMoon;
+uniform vec3 uAnti;
+uniform float uUnit;
+varying vec3 vEclPos;
+const float MOON_DIST = ${REAL_MOON_DIST.toFixed(1)};
+const float MOON_R = ${(MOON.radius).toFixed(4)};
+const float K_UMBRA_EARTH = ${((REAL_SUN_RADIUS - 1) / REAL_SUN_DIST).toFixed(6)};
+const float K_PENUMBRA_EARTH = ${((REAL_SUN_RADIUS + 1) / REAL_SUN_DIST).toFixed(6)};
+const float K_UMBRA_MOON = ${((REAL_SUN_RADIUS - MOON.radius) / REAL_SUN_DIST).toFixed(6)};
+const float K_PENUMBRA_MOON = ${((REAL_SUN_RADIUS + MOON.radius) / REAL_SUN_DIST).toFixed(6)};
+
+// Eclipse lunar: sombra da Terra caindo sobre este ponto da Lua (0 = sombra, 1 = iluminado)
+float lunarShadow() {
+  vec3 q = normalize(uMoon - uEarth) * MOON_DIST + (vEclPos - uMoon) / uUnit;
+  float along = dot(q, uAnti);
+  if (along <= 0.0) return 1.0;
+  float perp = length(q - uAnti * along);
+  return smoothstep(1.0 - along * K_UMBRA_EARTH, 1.0 + along * K_PENUMBRA_EARTH, perp);
+}
+
+// Eclipse solar: sombra da Lua caindo sobre este ponto da Terra (0 = sombra, 1 = iluminado)
+float solarShadow() {
+  vec3 m = normalize(uMoon - uEarth) * MOON_DIST;
+  vec3 r = (vEclPos - uEarth) / uUnit - m;
+  float along = dot(r, uAnti);
+  if (along <= 0.0) return 1.0;
+  float perp = length(r - uAnti * along);
+  float inner = max(MOON_R - along * K_UMBRA_MOON, 0.0);
+  return smoothstep(inner, MOON_R + along * K_PENUMBRA_MOON, perp);
+}
+`;
+
+// Injeta a sombra de eclipse no material padrão do three.js
+function addEclipse(material, key, fnName, tint) {
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, ECL);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vEclPos;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvEclPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + ECL_HEAD)
+      .replace(
+        '#include <opaque_fragment>',
+        `outgoingLight *= mix(${tint}, vec3(1.0), ${fnName}());\n#include <opaque_fragment>`
+      );
+  };
+  material.customProgramCacheKey = () => key; // programas diferentes para Terra e Lua
+}
+
 /* ---------- Terra ---------- */
+// Eixo inclinado 23,44° em relação à órbita: a estação (inverno/verão) sai da data real
 const earthTilt = new THREE.Group();
-earthTilt.rotation.set(deg(18), 0, deg(-23.4));
-root.add(earthTilt);
+earthTilt.rotation.x = -deg(OBLIQUITY);
+sky.add(earthTilt);
 
 const earth = new THREE.Mesh(
   new THREE.SphereGeometry(1, 64, 64),
   new THREE.MeshStandardMaterial({ color: 0x1a3a6b, roughness: 1, metalness: 0 })
 );
+earth.rotation.y = deg(A.gmst); // começa na hora real: o lado do dia é o que está sob o Sol agora
+addEclipse(earth.material, 'earth-eclipse', 'solarShadow', 'vec3(0.12)');
 earthTilt.add(earth);
 
 loadTexture(CONFIG.texture, (tex) => {
@@ -100,12 +220,54 @@ loadTexture(CONFIG.texture, (tex) => {
   earth.material.needsUpdate = true;
 });
 
-/* ---------- Atmosfera ---------- */
+/* ---------- Luzes das cidades (só aparecem no lado da noite) ---------- */
+const nightLights = new THREE.Mesh(
+  new THREE.SphereGeometry(1.002, 64, 64),
+  new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: { uMap: { value: null }, uSun: { value: sunView } },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vN;
+      void main() {
+        vUv = uv;
+        vN = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `
+      uniform sampler2D uMap;
+      uniform vec3 uSun;
+      varying vec2 vUv;
+      varying vec3 vN;
+      void main() {
+        float night = smoothstep(0.10, -0.15, dot(normalize(vN), uSun));
+        vec3 c = texture2D(uMap, vUv).rgb * vec3(1.0, 0.85, 0.6) * night * 1.3;
+        gl_FragColor = vec4(c, 1.0);
+        #include <colorspace_fragment>
+      }`,
+  })
+);
+nightLights.visible = false;
+earth.add(nightLights); // gira junto com a Terra
+
+loadTexture(CONFIG.lights, (tex) => {
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  nightLights.material.uniforms.uMap.value = tex;
+  nightLights.visible = true;
+});
+
+/* ---------- Atmosfera (mais forte no lado iluminado) ---------- */
 const atmosphere = new THREE.Mesh(
     new THREE.SphereGeometry(1.14, 64, 64),
     new THREE.ShaderMaterial({
       transparent: true,
-      uniforms: { uColor: { value: new THREE.Color(0.26, 0.65, 1.0) } },
+      uniforms: {
+        uColor: { value: new THREE.Color(0.26, 0.65, 1.0) },
+        uSun: { value: sunView },
+      },
       side: THREE.BackSide,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
@@ -117,22 +279,30 @@ const atmosphere = new THREE.Mesh(
         }`,
       fragmentShader: `
         uniform vec3 uColor;
+        uniform vec3 uSun;
         varying vec3 vN;
         void main() {
           float i = pow(max(0.62 - dot(vN, vec3(0.0, 0.0, 1.0)), 0.0), 3.0);
-          gl_FragColor = vec4(uColor, 1.0) * i * 0.9;
+          float lit = smoothstep(-0.35, 0.35, dot(normalize(vN), uSun));
+          gl_FragColor = vec4(uColor, 1.0) * i * 0.9 * (0.1 + 0.9 * lit);
         }`,
     })
 );
 root.add(atmosphere);
 
 /* ---------- Lua ---------- */
-const moonTilt = new THREE.Group();   // inclinação do plano da órbita
-moonTilt.rotation.set(deg(MOON.tilt[0]), 0, deg(MOON.tilt[1]));
-root.add(moonTilt);
+// Órbita real: inclinada 5,1° em relação à eclíptica, com o nó ascendente na posição de hoje
+const moonNode = new THREE.Group();
+moonNode.rotation.y = deg(A.node);
+sky.add(moonNode);
+
+const moonIncl = new THREE.Group();
+moonIncl.rotation.x = deg(MOON.inclination);
+moonNode.add(moonIncl);
 
 const moonPivot = new THREE.Group();  // gira e leva a Lua ao redor da Terra
-moonTilt.add(moonPivot);
+moonPivot.rotation.y = deg(A.moonL - A.node); // começa na posição (fase) real de hoje
+moonIncl.add(moonPivot);
 
 const moon = new THREE.Mesh(
   new THREE.SphereGeometry(MOON.radius, 48, 48),
@@ -140,6 +310,7 @@ const moon = new THREE.Mesh(
 );
 moon.position.x = MOON.orbitRadius;
 moon.rotation.y = Math.PI; // a mesma face fica sempre voltada para a Terra
+addEclipse(moon.material, 'moon-eclipse', 'lunarShadow', 'vec3(0.22, 0.06, 0.03)'); // eclipse: Lua avermelhada
 moonPivot.add(moon);
 
 loadTexture(MOON.texture, (tex) => {
@@ -349,9 +520,23 @@ function resize() {
 window.addEventListener('resize', resize);
 resize();
 
+/* ---------- Posição do Sol neste frame (para sombras e brilho) ---------- */
+const sunWorld = new THREE.Vector3();
+function updateSunUniforms() {
+  root.updateMatrixWorld(true);
+  earth.getWorldPosition(ECL.uEarth.value);
+  moon.getWorldPosition(ECL.uMoon.value);
+  sun.getWorldPosition(sunWorld);
+  ECL.uAnti.value.copy(ECL.uEarth.value).sub(sunWorld).normalize(); // do Sol para a Terra
+  ECL.uUnit.value = root.scale.x;
+  sunView.copy(sunWorld).sub(ECL.uEarth.value).normalize();         // da Terra para o Sol (câmera sem rotação)
+}
+
 /* ---------- Loop ---------- */
 const clock = new THREE.Clock();
-const earthRate = ((CONFIG.clockwise ? -1 : 1) * TAU) / CONFIG.secondsPerRotation;
+const earthRate = ((CONFIG.clockwise ? -1 : 1) * TAU) / CONFIG.secondsPerRotation; // 1 dia solar por volta
+const moonSec = MOON.realRatio ? CONFIG.secondsPerRotation * SYNODIC_DAYS : MOON.orbitSec;
+const moonRate = TAU / moonSec; // a Lua anda para leste, como a Terra gira (mesmo sentido)
 const lean = new THREE.Vector2();
 
 renderer.setAnimationLoop(() => {
@@ -376,12 +561,13 @@ renderer.setAnimationLoop(() => {
   const orbitBoost = 1 + (boost - 1) * 0.3; // a Lua acompanha, mais de leve
   updateSmoke(dt);
 
-  // Terra gira no próprio eixo
+  // Terra gira no próprio eixo (dia e noite)
   earth.rotation.y += earthRate * speedFactor * boost * dt;
 
-  // Lua orbita a Terra
-  moonPivot.rotation.z += ((-MOON.direction * TAU) / MOON.orbitSec) * speedFactor * orbitBoost * dt;
+  // Lua orbita a Terra (fases)
+  moonPivot.rotation.y += moonRate * speedFactor * orbitBoost * dt;
 
+  updateSunUniforms();
   renderer.render(scene, camera);
 });
 })();
