@@ -46,6 +46,14 @@
         ['Natureza', 'Nature', 'Luonto'],
         ['Teste de QI', 'IQ Test', 'Älykkyystesti'],
 
+        // Nomes dos aplicativos
+        ['Calc Hidráulica Pro', 'Hydraulic Calculator Pro', 'Hydrauliikkalaskin Pro'],
+        ['Calc Elétrico Pro', 'Electrical Calculator Pro', 'Sähkölaskin Pro'],
+        ['Calc Pintura Pro', 'Paint Calculator Pro', 'Maalauslaskin Pro'],
+        ['Calculadora Construção Pro', 'Construction Calculator Pro', 'Rakennuslaskin Pro'],
+        ['Serviço Rápido', 'Quick Service', 'Pikapalvelu'],
+        ['Mike & Caramela no Labirinto', 'Mike & Caramela in the Maze', 'Mike & Caramela Sokkelossa'],
+
         // Hidráulica
         ['Cálculos hidráulicos rápidos e confiáveis para encanadores, hidráulicos, instaladores e projetistas.', 'Fast, reliable hydraulic calculations for plumbers, installers and designers.', 'Nopeat ja luotettavat hydrauliikkalaskelmat putkiasentajille, asentajille ja suunnittelijoille.'],
         ['Dimensionamento de tubos', 'Pipe sizing', 'Putkien mitoitus'],
